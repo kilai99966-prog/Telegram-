@@ -3,7 +3,6 @@ const http = require('http');
 const WebSocket = require('ws');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const multer = require('multer');
 const crypto = require('crypto');
 
 const app = express();
@@ -12,12 +11,11 @@ const wss = new WebSocket.Server({ server });
 
 const JWT_SECRET = 'super-secret-key-123';
 const uid = () => crypto.randomBytes(8).toString('hex');
-const upload = multer({ storage: multer.memoryStorage() });
 
-app.use(express.json({ limit: '50mb' }));
+app.use(express.json({ limit: '100mb' }));
 
 // ========== БАЗА ==========
-let db = { users: [], chats: [], messages: [], members: [] };
+let db = { users: [], chats: [], messages: [], members: [], reactions: [] };
 
 const getUser = id => db.users.find(u => u.id === id);
 const getUserByUsername = username => db.users.find(u => u.username.toLowerCase() === username.toLowerCase());
@@ -40,7 +38,10 @@ function chatInfo(chat, userId) {
 
 function fullMsg(m) {
   if (!m) return null;
-  return { id: m.id, chatId: m.chat_id, senderId: m.sender_id, text: m.text, type: m.type || 'text', edited: m.edited, createdAt: m.created_at };
+  let replyTo = null;
+  if (m.reply_to) { const rm = db.messages.find(x => x.id === m.reply_to); if (rm && !rm.deleted) replyTo = { id: rm.id, senderId: rm.sender_id, text: rm.text ? rm.text.slice(0, 50) : '[медиа]' }; }
+  const msgReactions = db.reactions.filter(r => r.message_id === m.id);
+  return { id: m.id, chatId: m.chat_id, senderId: m.sender_id, text: m.text, type: m.type || 'text', fileUrl: m.file_url, replyTo, reactions: msgReactions, edited: m.edited, createdAt: m.created_at };
 }
 
 // ========== API ==========
@@ -70,15 +71,15 @@ const auth = (req, res, next) => {
 
 app.get('/api/me', auth, (req, res) => res.json({ user: publicUser(req.user) }));
 
-app.post('/api/profile', auth, upload.single('avatar'), (req, res) => {
-  const { name, bio, username } = req.body;
+app.post('/api/profile', auth, (req, res) => {
+  const { name, bio, username, avatar } = req.body;
   if (username && username !== req.user.username) {
     if (getUserByUsername(username)) return res.status(400).json({ error: 'Юзернейм занят' });
     req.user.username = username.toLowerCase();
   }
   if (name) req.user.name = name;
   if (bio !== undefined) req.user.bio = bio;
-  if (req.file) req.user.avatar = `data:${req.file.mimetype};base64,${req.file.buffer.toString('base64')}`;
+  if (avatar !== undefined) req.user.avatar = avatar;
   res.json({ user: publicUser(req.user) });
 });
 
@@ -103,18 +104,11 @@ app.post('/api/chats', auth, (req, res) => {
   res.json({ chat: chatInfo(chat, req.user.id) });
 });
 
-app.post('/api/chats/:id/members', auth, (req, res) => {
-  const chat = getChat(req.params.id);
-  if (!chat || !isAdmin(chat.id, req.user.id)) return res.status(403).json({ error: 'Нет прав' });
-  if (!isMember(chat.id, req.body.userId)) db.members.push({ chat_id: chat.id, user_id: req.body.userId, is_admin: 0 });
-  res.json({ ok: true });
-});
-
 app.get('/api/chats', auth, (req, res) => {
   const chats = db.members.filter(m => m.user_id === req.user.id).map(m => getChat(m.chat_id)).filter(Boolean).map(c => {
     const info = chatInfo(c, req.user.id);
     const last = db.messages.filter(m => m.chat_id === c.id).sort((a,b) => b.created_at - a.created_at)[0];
-    info.lastMessage = last ? { text: last.text, createdAt: last.created_at } : null;
+    info.lastMessage = last ? { text: last.text || '[медиа]', createdAt: last.created_at } : null;
     return info;
   }).sort((a, b) => (b.lastMessage?.createdAt || 0) - (a.lastMessage?.createdAt || 0));
   res.json({ chats });
@@ -135,6 +129,14 @@ app.post('/api/dm/:userId', auth, (req, res) => {
 app.get('/api/chats/:id/messages', auth, (req, res) => {
   if (!isMember(req.params.id, req.user.id)) return res.status(403).json({ error: 'Нет' });
   res.json({ messages: db.messages.filter(m => m.chat_id === req.params.id && !m.deleted).sort((a,b) => a.created_at - b.created_at).map(fullMsg) });
+});
+
+app.delete('/api/chats/:id', auth, (req, res) => {
+  const chat = getChat(req.params.id);
+  if (!chat || chat.owner_id !== req.user.id) return res.status(403).json({ error: 'Нет прав' });
+  db.chats = db.chats.filter(c => c.id !== chat.id);
+  db.members = db.members.filter(m => m.chat_id !== chat.id);
+  res.json({ ok: true });
 });
 
 app.put('/api/messages/:id', auth, (req, res) => {
@@ -175,9 +177,17 @@ wss.on('connection', (ws, req) => {
       if (!isMember(d.chatId, userId)) return;
       const chat = getChat(d.chatId);
       if (chat.type === 'channel' && !isAdmin(chat.id, userId)) return ws.send(JSON.stringify({ type: 'error', error: 'В канале пишут только админы!' }));
-      const id = uid(); const msg = { id, chat_id: d.chatId, sender_id: userId, text: d.text || '', created_at: Date.now() };
+      const id = uid(); const msg = { id, chat_id: d.chatId, sender_id: userId, text: d.text || '', type: d.msgType || 'text', file_url: d.fileUrl, reply_to: d.replyTo, created_at: Date.now() };
       db.messages.push(msg);
       broadcastToChat(d.chatId, { type: 'new_message', message: fullMsg(msg) });
+    }
+    if (d.type === 'add_reaction') {
+      const m = db.messages.find(x => x.id === d.messageId);
+      if (!m || !isMember(m.chat_id, userId)) return;
+      const existing = db.reactions.find(r => r.message_id === m.id && r.user_id === userId && r.emoji === d.emoji);
+      if (existing) db.reactions = db.reactions.filter(r => r !== existing);
+      else { db.reactions = db.reactions.filter(r => !(r.message_id === m.id && r.user_id === userId)); db.reactions.push({ message_id: m.id, user_id: userId, emoji: d.emoji }); }
+      broadcastToChat(m.chat_id, { type: 'message_edited', message: fullMsg(m) });
     }
   });
   ws.on('close', () => { const s = sockets.get(userId); if (s) { s.delete(ws); if (!s.size) sockets.delete(userId); } });
@@ -237,11 +247,16 @@ const htmlCode = `
   .messages { flex: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 8px; }
   .msg-row { display: flex; gap: 10px; align-items: flex-end; }
   .msg-row.own { flex-direction: row-reverse; }
-  .msg-bubble { max-width: 75%; padding: 12px 16px; border-radius: 18px; background: rgba(255,255,255,0.1); font-size: 14px; line-height: 1.5; word-wrap: break-word; cursor: pointer; }
+  .msg-bubble { max-width: 75%; padding: 12px 16px; border-radius: 18px; background: rgba(255,255,255,0.1); font-size: 14px; line-height: 1.5; word-wrap: break-word; cursor: pointer; position: relative; }
   .msg-row.own .msg-bubble { background: linear-gradient(135deg, #2563eb, #1d4ed8); color: #fff; border-bottom-right-radius: 4px; }
   .msg-row:not(.own) .msg-bubble { border-bottom-left-radius: 4px; }
   .msg-sender { font-size: 12px; font-weight: 600; color: var(--primary); margin-bottom: 4px; cursor: pointer; }
   .msg-meta { font-size: 10px; margin-top: 4px; opacity: 0.5; display: flex; justify-content: flex-end; }
+  .reply-box { background: rgba(0,0,0,0.2); border-left: 3px solid #fff; padding: 4px 8px; border-radius: 4px; margin-bottom: 6px; font-size: 12px; }
+  .reaction-list { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 5px; }
+  .reaction { background: rgba(255,255,255,0.1); padding: 2px 6px; border-radius: 10px; font-size: 12px; cursor: pointer; user-select: none; }
+  .reaction.mine { background: rgba(56, 189, 248, 0.4); border: 1px solid var(--primary); }
+  .msg-img { max-width: 100%; border-radius: 10px; margin-bottom: 5px; }
   .composer { padding: 16px; border-top: 1px solid var(--border); display: flex; gap: 12px; background: var(--panel); align-items: center; }
   .composer input { flex: 1; padding: 14px 20px; border-radius: 24px; }
   .send-btn { width: 48px; height: 48px; border-radius: 50%; border: none; background: var(--primary); color: #fff; font-size: 20px; cursor: pointer; display: flex; align-items: center; justify-content: center; }
@@ -308,6 +323,8 @@ const htmlCode = `
       </div>
       <div id="messages" class="messages"></div>
       <div class="composer">
+        <input type="file" id="fileInput" hidden accept="image/*,audio/*">
+        <button class="icon-btn" onclick="document.getElementById('fileInput').click()">📎</button>
         <input id="messageInput" type="text" placeholder="Сообщение...">
         <button id="sendBtn" class="send-btn">➤</button>
       </div>
@@ -318,7 +335,7 @@ const htmlCode = `
 <script>
 setInterval(() => { const s = document.createElement('div'); s.classList.add('snowflake'); s.innerHTML = '❄'; s.style.left = Math.random() * 100 + 'vw'; s.style.animationDuration = (Math.random() * 3 + 3) + 's'; s.style.fontSize = (Math.random() * 10 + 10) + 'px'; document.body.appendChild(s); setTimeout(() => s.remove(), 6000); }, 300);
 const $ = id => document.getElementById(id);
-const state = { token: localStorage.getItem('token'), user: null, chats: [], currentChatId: null, currentChat: null, messages: [], ws: null };
+const state = { token: localStorage.getItem('token'), user: null, chats: [], currentChatId: null, currentChat: null, messages: [], ws: null, replyTo: null };
 async function api(path, opts = {}) { const headers = { ...(opts.headers || {}) }; if (!(opts.body instanceof FormData)) headers['Content-Type'] = 'application/json'; if (state.token) headers['Authorization'] = 'Bearer ' + state.token; const res = await fetch('/api' + path, { ...opts, headers }); const data = await res.json().catch(() => ({})); if (!res.ok) throw new Error(data.error || 'Ошибка'); return data; }
 const esc = s => String(s || '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const initials = n => (n || '?').trim().slice(0, 2).toUpperCase();
@@ -336,15 +353,52 @@ async function loadChats() { try { const d = await api('/chats'); state.chats = 
 function renderChats() { $('chatList').innerHTML = ''; state.chats.forEach(c => { const el = document.createElement('div'); el.className = 'chat-item' + (c.id === state.currentChatId ? ' active' : ''); el.onclick = () => openChat(c.id); el.innerHTML = avatarHtml(c, 'avatar small') + '<div class="chat-meta"><div class="chat-title-row"><span>' + esc(c.name) + (c.type === 'channel' ? ' 📢' : c.type === 'group' ? ' 👥' : '') + '</span></div><div class="last-msg">' + esc(c.lastMessage?.text || 'Нет сообщений') + '</div></div>'; $('chatList').appendChild(el); }); }
 async function openChat(id, silent = false) { try { const d = await api('/chats/' + id); state.currentChatId = id; state.currentChat = d.chat; if (!silent) { $('emptyChat').classList.add('hidden'); $('chatView').classList.remove('hidden'); const m = await api('/chats/' + id + '/messages'); state.messages = m.messages; } $('chatName').textContent = d.chat.name; $('chatType').textContent = d.chat.type === 'channel' ? 'Канал' : d.chat.type === 'group' ? 'Группа' : 'Личный чат'; $('chatAvatar').outerHTML = avatarHtml(d.chat, 'avatar small'); $('chatAvatar').id = 'chatAvatar'; renderMsgs(); $('app').classList.add('chat-open'); $('chatArea').classList.add('active'); } catch (e) { console.error(e); } }
 function renderMsgs() { $('messages').innerHTML = ''; state.messages.forEach(appendMsg); scrollBottom(); }
-function appendMsg(m) { const own = m.senderId === state.user.id; const row = document.createElement('div'); row.className = 'msg-row' + (own ? ' own' : ''); const bubble = document.createElement('div'); bubble.className = 'msg-bubble'; if (!own) bubble.innerHTML += '<div class="msg-sender" onclick="showUser(\'' + m.senderId + '\')">' + esc(state.currentChat.members.find(x => x.id === m.senderId)?.name || 'User') + '</div>'; bubble.innerHTML += '<div>' + esc(m.text) + '</div><div class="msg-meta">' + fmtTime(m.createdAt) + (m.edited ? ' (изм.)' : '') + '</div>'; bubble.onclick = () => { if (own) editMsg(m); }; row.appendChild(bubble); $('messages').appendChild(row); }
+function appendMsg(m) { 
+  const own = m.senderId === state.user.id; const row = document.createElement('div'); row.className = 'msg-row' + (own ? ' own' : ''); const bubble = document.createElement('div'); bubble.className = 'msg-bubble'; 
+  if (!own) bubble.innerHTML += '<div class="msg-sender" onclick="showUser(\'' + m.senderId + '\')">' + esc(state.currentChat.members.find(x => x.id === m.senderId)?.name || 'User') + '</div>'; 
+  if (m.replyTo) bubble.innerHTML += '<div class="reply-box">' + esc(m.replyTo.text) + '</div>';
+  if (m.type === 'image') bubble.innerHTML += '<img src="' + m.fileUrl + '" class="msg-img">';
+  if (m.type === 'audio') bubble.innerHTML += '<audio controls src="' + m.fileUrl + '" style="max-width:100%"></audio>';
+  if (m.text) bubble.innerHTML += '<div>' + esc(m.text) + '</div>';
+  bubble.innerHTML += '<div class="msg-meta">' + fmtTime(m.createdAt) + (m.edited ? ' (изм.)' : '') + '</div>'; 
+  
+  const rx = document.createElement('div'); rx.className = 'reaction-list';
+  if (m.reactions && m.reactions.length) {
+    const counts = {}; m.reactions.forEach(r => { counts[r.emoji] = (counts[r.emoji] || 0) + 1; });
+    for (const [e, count] of Object.entries(counts)) { const isMine = m.reactions.find(r => r.emoji === e && r.user_id === state.user.id); rx.innerHTML += '<div class="reaction ' + (isMine ? 'mine' : '') + '" onclick="sendReaction(\'' + m.id + '\',\'' + e + '\')">' + e + ' ' + count + '</div>'; }
+  }
+  rx.innerHTML += '<div class="reaction" onclick="showReactionPicker(\'' + m.id + '\')">+</div>';
+  bubble.appendChild(rx);
+  
+  bubble.onclick = (e) => { if(e.target.classList.contains('reaction')) return; if (own) showMsgMenu(m); else { state.replyTo = m; $('messageInput').placeholder = 'Ответ: ' + (m.text || 'медиа'); } };
+  row.appendChild(bubble); $('messages').appendChild(row); 
+}
 function scrollBottom() { $('messages').scrollTop = $('messages').scrollHeight; }
-$('sendBtn').onclick = () => { const v = $('messageInput').value.trim(); if (!v) return; state.ws.send(JSON.stringify({ type: 'send_message', chatId: state.currentChatId, text: v })); $('messageInput').value = ''; };
+$('sendBtn').onclick = () => { const v = $('messageInput').value.trim(); if (!v && !state.pendingFile) return; state.ws.send(JSON.stringify({ type: 'send_message', chatId: state.currentChatId, text: v, replyTo: state.replyTo?.id })); $('messageInput').value = ''; state.replyTo = null; $('messageInput').placeholder = 'Сообщение...'; };
 $('searchInput').oninput = async (e) => { const q = e.target.value.trim(); if (!q) return $('searchResults').classList.add('hidden'); const d = await api('/search?q=' + encodeURIComponent(q)); $('searchResults').innerHTML = d.users.map(u => '<div class="search-result-item" onclick="showUser(\'' + u.id + '\')">' + avatarHtml(u, 'avatar small') + '<div><b>' + esc(u.name) + '</b><br><span style="color:var(--sub);font-size:12px">@' + u.username + '</span></div></div>').join(''); $('searchResults').classList.remove('hidden'); };
 async function startDm(id) { const d = await api('/dm/' + id, { method: 'POST' }); closeModal(); $('searchResults').classList.add('hidden'); $('searchInput').value = ''; loadChats(); openChat(d.chat.id); }
-function closeChat() { $('app').classList.remove('chat-open'); $('chatArea').classList.remove('active'); }
+function closeChat() { $('app').classList.remove('chat-open'); $('chatArea').classList.remove('active'); state.currentChatId = null; }
+
+// Upload File
+$('fileInput').onchange = (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  const reader = new FileReader();
+  reader.onload = () => { state.ws.send(JSON.stringify({ type: 'send_message', chatId: state.currentChatId, text: '', msgType: f.type.startsWith('image') ? 'image' : 'audio', fileUrl: reader.result })); };
+  reader.readAsDataURL(f);
+  $('fileInput').value = '';
+};
+
+function sendReaction(msgId, emoji) { state.ws.send(JSON.stringify({ type: 'add_reaction', messageId: msgId, emoji })); }
+function showReactionPicker(msgId) { openModal('<h3>Реакция</h3><div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap"><button class="btn-primary" onclick="sendReaction(\'' + msgId + '\',\'❤️\');closeModal()">❤️</button><button class="btn-primary" onclick="sendReaction(\'' + msgId + '\',\'🔥\');closeModal()">🔥</button><button class="btn-primary" onclick="sendReaction(\'' + msgId + '\',\'👍\');closeModal()">👍</button><button class="btn-primary" onclick="sendReaction(\'' + msgId + '\',\'😂\');closeModal()">😂</button></div>'); }
 
 function openModal(html) { $('modalRoot').innerHTML = '<div class="modal" onclick="if(event.target===this)closeModal()"><div class="modal-content">' + html + '</div></div>'; }
 function closeModal() { $('modalRoot').innerHTML = ''; }
+
+function showMsgMenu(m) {
+  openModal('<h3>Действия</h3><div class="menu-list"><button class="menu-item" onclick="editMsg(\'' + m.id + '\',\'' + esc(m.text) + '\')">✏️ Изменить</button><button class="menu-item danger" onclick="deleteMsg(\'' + m.id + '\')">🗑️ Удалить</button><button class="menu-item" onclick="closeModal()">Отмена</button></div>');
+}
+async function editMsg(id, oldText) { const t = prompt('Изменить сообщение:', oldText); if (t !== null && t !== oldText) { await api('/messages/' + id, { method: 'PUT', body: JSON.stringify({ text: t }) }); } closeModal(); }
+async function deleteMsg(id) { await api('/messages/' + id, { method: 'DELETE' }); closeModal(); }
 
 function showMyProfile() {
   openModal('<h3>Мой профиль</h3><div style="text-align:center;margin:15px 0;">' + avatarHtml(state.user, 'avatar') + '</div><div class="menu-list"><button class="menu-item" onclick="editProfile()">✏️ Редактировать профиль</button><button class="menu-item" onclick="showSettings()">⚙️ Настройки</button><button class="menu-item danger" onclick="logout()">🚪 Выйти</button></div>');
@@ -353,37 +407,29 @@ function editProfile() {
   openModal('<h3>Редактировать</h3><div class="auth-form"><label>Аватар</label><input type="file" id="editAvatar" accept="image/*"><label>Имя</label><input type="text" id="editName" value="' + esc(state.user.name) + '"><label>Юзернейм</label><input type="text" id="editUsername" value="' + esc(state.user.username) + '"><label>О себе</label><textarea id="editBio">' + esc(state.user.bio || '') + '</textarea><button class="btn-primary" onclick="saveProfile()">Сохранить</button><button class="btn-primary" style="background:rgba(255,255,255,0.1)" onclick="closeModal()">Отмена</button></div>');
 }
 async function saveProfile() {
-  const fd = new FormData();
-  fd.append('name', $('editName').value); fd.append('username', $('editUsername').value); fd.append('bio', $('editBio').value);
-  if ($('editAvatar').files[0]) fd.append('avatar', $('editAvatar').files[0]);
-  try { const d = await api('/profile', { method: 'POST', body: fd }); state.user = d.user; renderMyProfile(); closeModal(); } catch (e) { alert(e.message); }
+  let avatarData = state.user.avatar;
+  const f = $('editAvatar').files[0];
+  if (f) { avatarData = await new Promise(res => { const r = new FileReader(); r.onload = () => res(r.result); r.readAsDataURL(f); }); }
+  const name = $('editName').value; const username = $('editUsername').value; const bio = $('editBio').value;
+  try { const d = await api('/profile', { method: 'POST', body: JSON.stringify({ name, username, bio, avatar: avatarData }) }); state.user = d.user; renderMyProfile(); closeModal(); } catch (e) { alert(e.message); }
 }
 function showSettings() {
   openModal('<h3>Настройки</h3><div class="menu-list"><button class="menu-item">🌙 Тёмная тема (вкл)</button><button class="menu-item">🔔 Уведомления (вкл)</button><button class="menu-item">🔊 Звуки (вкл)</button><button class="menu-item">🛡️ Приватность</button><button class="menu-item">🌐 Язык: Русский</button><button class="menu-item">📱 Данные и память</button><button class="menu-item">❓ Помощь</button><button class="menu-item danger" onclick="deleteAcc()">🗑️ Удалить аккаунт</button><button class="menu-item" onclick="closeModal()">Закрыть</button></div>');
 }
 async function deleteAcc() { if(confirm('Удалить аккаунт?')) { await api('/me', {method:'DELETE'}); localStorage.clear(); location.reload(); } }
 function logout() { localStorage.clear(); location.reload(); }
+function showUser(id) { api('/user/' + id).then(d => { openModal('<h3>Профиль</h3><div style="text-align:center;margin:15px 0;">' + avatarHtml(d.user, 'avatar') + '<h2>' + esc(d.user.name) + '</h2><div style="color:var(--sub)">@' + d.user.username + '</div></div><p style="text-align:center">' + esc(d.user.bio || '') + '</p><div style="margin-top:20px"><button class="btn-primary" style="width:100%" onclick="startDm(\'' + d.user.id + '\')">Написать</button></div><button class="btn-primary" style="background:rgba(255,255,255,0.1);width:100%;margin-top:10px" onclick="closeModal()">Закрыть</button>'); }); }
 
-function showUser(id) {
-  api('/user/' + id).then(d => {
-    openModal('<h3>Профиль</h3><div style="text-align:center;margin:15px 0;">' + avatarHtml(d.user, 'avatar') + '<h2>' + esc(d.user.name) + '</h2><div style="color:var(--sub)">@' + d.user.username + '</div></div><p style="text-align:center">' + esc(d.user.bio || '') + '</p><div style="margin-top:20px"><button class="btn-primary" style="width:100%" onclick="startDm(\'' + d.user.id + '\')">Написать</button></div><button class="btn-primary" style="background:rgba(255,255,255,0.1);width:100%;margin-top:10px" onclick="closeModal()">Закрыть</button>');
-  });
-}
+function showNewChatMenu() { openModal('<h3>Создать</h3><div class="menu-list"><button class="menu-item" onclick="createChat(\'group\')">👥 Новая группа</button><button class="menu-item" onclick="createChat(\'channel\')">📢 Новый канал</button><button class="menu-item" onclick="closeModal()">Закрыть</button></div>'); }
+async function createChat(type) { const name = prompt(type === 'group' ? 'Название группы:' : 'Название канала:'); if (!name) return; await api('/chats', { method: 'POST', body: JSON.stringify({ type, name }) }); closeModal(); loadChats(); }
 
-function showNewChatMenu() {
-  openModal('<h3>Создать</h3><div class="menu-list"><button class="menu-item" onclick="createChat(\'group\')">👥 Новая группа</button><button class="menu-item" onclick="createChat(\'channel\')">📢 Новый канал</button><button class="menu-item" onclick="closeModal()">Закрыть</button></div>');
+function showChatInfo() {
+  const c = state.currentChat;
+  if (!c) return;
+  if (c.type === 'dm') { const o = c.members.find(m => m.id !== state.user.id); if (o) return showUser(o.id); }
+  openModal('<h3>' + esc(c.name) + '</h3><p>' + esc(c.description || '') + '</p><p style="margin-top:10px;color:var(--sub)">Участников: ' + c.members.length + '</p>' + (c.ownerId === state.user.id ? '<button class="btn-primary danger" style="margin-top:15px" onclick="deleteChat()">Удалить чат</button>' : '') + '<button class="btn-primary" style="background:rgba(255,255,255,0.1);margin-top:10px" onclick="closeModal()">Закрыть</button>');
 }
-async function createChat(type) {
-  const name = prompt(type === 'group' ? 'Название группы:' : 'Название канала:');
-  if (!name) return;
-  await api('/chats', { method: 'POST', body: JSON.stringify({ type, name }) });
-  closeModal(); loadChats();
-}
-
-async function editMsg(m) {
-  const t = prompt('Изменить сообщение:', m.text);
-  if (t && t !== m.text) await api('/messages/' + m.id, { method: 'PUT', body: JSON.stringify({ text: t }) });
-}
+async function deleteChat() { if(confirm('Удалить этот чат для всех?')) { await api('/chats/' + state.currentChatId, { method: 'DELETE' }); closeModal(); closeChat(); loadChats(); } }
 
 if (state.token) { api('/me').then(d => { state.user = d.user; enterApp(); }).catch(() => localStorage.clear()); }
 </script>
